@@ -1,0 +1,1387 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Он в доме</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    :root {
+      color-scheme: dark;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #000;
+      color: #d9d4c7;
+      font-family: Georgia, serif;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #w { position: relative; width: 100%; height: 100%; }
+    #g, #c { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    #c { touch-action: none; }
+    #task {
+      position: absolute;
+      top: max(10px, env(safe-area-inset-top));
+      left: 12px;
+      right: 64px;
+      text-align: center;
+      font-size: 16px;
+      text-shadow: 0 0 8px #000;
+      pointer-events: none;
+    }
+    #mute {
+      position: absolute;
+      top: max(8px, env(safe-area-inset-top));
+      right: max(10px, env(safe-area-inset-right));
+      min-width: 0;
+      padding: 6px 10px;
+      font-size: 13px;
+      z-index: 5;
+    }
+    .ui {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding: 0 14px;
+      text-align: center;
+      pointer-events: none;
+    }
+    .ui p {
+      margin: 0;
+      background: #000c;
+      padding: 8px 12px;
+      font-size: 18px;
+      border: 1px solid #3a1212;
+    }
+    button {
+      font: 18px Georgia, serif;
+      background: #2a0505;
+      color: #f1e9da;
+      border: 1px solid #8d1616;
+      padding: 12px 22px;
+      min-width: 200px;
+      touch-action: none;
+      pointer-events: auto;
+      cursor: pointer;
+    }
+    button:focus-visible { outline: 2px solid #fff; }
+    #act {
+      left: auto;
+      right: max(14px, env(safe-area-inset-right));
+      bottom: 24px;
+    }
+    #act button { border-radius: 40px; background: #3a0808cc; min-width: 0; }
+    @media (orientation: landscape) { .menu #ov { left: 50%; } }
+    @media (max-height: 500px) {
+      .ui { gap: 4px; bottom: 6px; }
+      .ui p { font-size: 14px; padding: 4px 8px; }
+      button { font-size: 15px; padding: 7px 16px; }
+    }
+  </style>
+</head>
+<body>
+  <div id="w">
+    <canvas id="g"></canvas>
+    <canvas id="c" width="360" height="600"></canvas>
+    <div id="task"></div>
+    <button id="mute" type="button" aria-label="Звук">Звук: ВКЛ</button>
+    <div class="ui" id="act"></div>
+    <div class="ui" id="ov"></div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script>
+  (() => {
+    const $ = (id) => document.getElementById(id);
+    const ctx = $('c').getContext('2d');
+    const rnd = (n) => (Math.random() * n) | 0;
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+
+    const timers = new Set();
+    const later = (fn, ms) => {
+      const id = setTimeout(() => { timers.delete(id); fn(); }, ms);
+      timers.add(id);
+      return id;
+    };
+    const clearTimers = () => { timers.forEach(clearTimeout); timers.clear(); };
+
+    let S = { mode: 'menu' };
+    let keys = Object.create(null);
+    let joy = null, look = null;
+    let T = 0, last = 0, curAct = '';
+    let nextBoo = 0, nextScrape = 0, nextPulse = 0, nextClick = 0, nextStep = 0, nextBreath = 0;
+    let muted = false;
+
+    // --- Криповый процедурный саундтрек (Web Audio) ---
+    let ac = null, masterGain = null, choirGain = null, droneFilter = null, droneGain = null;
+    let noiseBuffer = null, gritCurve = null;
+
+    function makeNoiseBuffer(context) {
+      const buf = context.createBuffer(1, context.sampleRate * 1.5, context.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      return buf;
+    }
+
+    function ensureAudio() {
+      if (!ac) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        ac = new AudioCtx();
+        noiseBuffer = makeNoiseBuffer(ac);
+        gritCurve = Float32Array.from({ length: 256 }, (_, i) => Math.tanh((i / 128 - 1) * 7.5));
+
+        const comp = ac.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.ratio.value = 8;
+        comp.attack.value = 0.005;
+        comp.release.value = 0.25;
+
+        masterGain = ac.createGain();
+        masterGain.gain.value = muted ? 0 : 0.9;
+        masterGain.connect(comp);
+        comp.connect(ac.destination);
+
+        droneFilter = ac.createBiquadFilter();
+        droneFilter.type = 'lowpass';
+        droneFilter.frequency.value = 150;
+        droneFilter.Q.value = 6;
+
+        droneGain = ac.createGain();
+        droneGain.gain.value = 0.28;
+        droneFilter.connect(droneGain);
+        droneGain.connect(masterGain);
+
+        [32.7, 34.65, 49.0, 69.3, 103.8].forEach((f, idx) => {
+          const o = ac.createOscillator();
+          const g = ac.createGain();
+          o.type = idx % 2 === 0 ? 'sawtooth' : 'triangle';
+          o.frequency.value = f;
+          g.gain.value = idx === 0 ? 0.5 : 0.16;
+          if (ac.createStereoPanner) {
+            const p = ac.createStereoPanner();
+            p.pan.value = ((idx / 4) * 2 - 1) * 0.7;
+            o.connect(g); g.connect(p); p.connect(droneFilter);
+          } else {
+            o.connect(g); g.connect(droneFilter);
+          }
+          o.start();
+        });
+
+        const choirFilter = ac.createBiquadFilter();
+        choirFilter.type = 'bandpass';
+        choirFilter.frequency.value = 640;
+        choirFilter.Q.value = 7;
+
+        const lfo = ac.createOscillator();
+        const lfoGain = ac.createGain();
+        lfo.frequency.value = 0.19;
+        lfoGain.gain.value = 210;
+        lfo.connect(lfoGain);
+        lfoGain.connect(choirFilter.frequency);
+        lfo.start();
+
+        choirGain = ac.createGain();
+        choirGain.gain.value = 0.055;
+        choirFilter.connect(choirGain);
+        choirGain.connect(masterGain);
+
+        [220, 233.08, 311.13, 466.16].forEach((f, i) => {
+          const o = ac.createOscillator();
+          const g = ac.createGain();
+          o.type = 'sawtooth';
+          o.frequency.value = f;
+          o.detune.value = (i - 1.5) * 14;
+          g.gain.value = 0.12;
+          o.connect(g); g.connect(choirFilter);
+          o.start();
+        });
+      }
+      if (ac.state === 'suspended') ac.resume().catch(() => {});
+    }
+
+    $('mute').onclick = () => {
+      muted = !muted;
+      $('mute').textContent = muted ? 'Звук: ВЫКЛ' : 'Звук: ВКЛ';
+      if (masterGain && ac) masterGain.gain.setTargetAtTime(muted ? 0 : 0.9, ac.currentTime, 0.03);
+    };
+
+    function panNode(pan) {
+      if (!ac || !ac.createStereoPanner) return null;
+      const p = ac.createStereoPanner();
+      p.pan.value = clamp(pan, -1, 1);
+      return p;
+    }
+
+    function playHeartbeat(intense) {
+      if (!ac || !masterGain) return;
+      const vol = intense ? 0.45 : 0.22;
+      tone(46, 0.16, vol, 'sine', 24, -0.2);
+      later(() => tone(42, 0.22, vol * 0.78, 'sine', 20, 0.2), 190);
+    }
+
+    function playMetalScrape() {
+      if (!ac || !masterGain || !noiseBuffer) return;
+      const t = ac.currentTime;
+      const dur = 0.55 + Math.random() * 0.7;
+      const src = ac.createBufferSource();
+      src.buffer = noiseBuffer;
+      src.playbackRate.value = 0.7 + Math.random() * 0.8;
+
+      const bp = ac.createBiquadFilter();
+      bp.type = 'bandpass';
+      const f0 = 1400 + Math.random() * 2600;
+      bp.frequency.setValueAtTime(f0, t);
+      bp.frequency.exponentialRampToValueAtTime(f0 * (Math.random() < 0.5 ? 0.45 : 1.55), t + dur);
+      bp.Q.value = 18;
+
+      const ws = ac.createWaveShaper();
+      ws.curve = gritCurve;
+
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.11, t + 0.08);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+
+      const pan = panNode(Math.random() * 2 - 1);
+      src.connect(bp); bp.connect(ws); ws.connect(g);
+      if (pan) { g.connect(pan); pan.connect(masterGain); }
+      else g.connect(masterGain);
+
+      src.start(t, Math.random() * 0.6, dur);
+    }
+
+    function playClick() {
+      const pan = (Math.random() * 2 - 1) * 0.9;
+      tone(2800 + Math.random() * 2400, 0.035, 0.08, 'square', 900, pan);
+    }
+
+    function playBreath(lowAir) {
+      if (!ac || !masterGain || !noiseBuffer) return;
+      const t = ac.currentTime;
+      const inhaleDur = lowAir ? 0.28 : 0.42;
+      const exhaleDur = lowAir ? 0.36 : 0.56;
+
+      const puff = (startOffset, dur, fStart, fEnd, vol, panVal) => {
+        const src = ac.createBufferSource();
+        src.buffer = noiseBuffer;
+        src.playbackRate.value = 0.8 + Math.random() * 0.35;
+
+        const bp = ac.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(fStart, t + startOffset);
+        bp.frequency.exponentialRampToValueAtTime(fEnd, t + startOffset + dur);
+        bp.Q.value = lowAir ? 4.2 : 2.6;
+
+        const g = ac.createGain();
+        g.gain.setValueAtTime(0.001, t + startOffset);
+        g.gain.linearRampToValueAtTime(vol, t + startOffset + dur * 0.35);
+        g.gain.exponentialRampToValueAtTime(0.001, t + startOffset + dur);
+
+        const pan = panNode(panVal);
+        src.connect(bp); bp.connect(g);
+        if (pan) { g.connect(pan); pan.connect(masterGain); }
+        else g.connect(masterGain);
+
+        src.start(t + startOffset, Math.random() * 0.5, dur + 0.05);
+      };
+
+      const vol = lowAir ? 0.34 : 0.22;
+      puff(0, inhaleDur, 420, 1350, vol, -0.15);
+      puff(inhaleDur + 0.05, exhaleDur, 1100, 320, vol * 0.9, 0.15);
+    }
+
+    function playMonsterStep(dist, panVal = 0) {
+      if (!ac || !masterGain || !noiseBuffer) return;
+      const proximity = clamp(1 - dist / 340, 0.12, 1);
+      const vol = 0.12 + proximity * 0.52;
+      const pan = clamp(panVal, -1, 1);
+
+      tone(68 + proximity * 24, 0.24, vol, 'sine', 22, pan);
+
+      const t = ac.currentTime;
+      const src = ac.createBufferSource();
+      src.buffer = noiseBuffer;
+      const lp = ac.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(340 + proximity * 520, t);
+      lp.frequency.exponentialRampToValueAtTime(95, t + 0.22);
+
+      const ws = ac.createWaveShaper();
+      ws.curve = gritCurve;
+
+      const g = ac.createGain();
+      g.gain.setValueAtTime(vol * 0.45, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+
+      const pNode = panNode(pan);
+      src.connect(lp); lp.connect(ws); ws.connect(g);
+      if (pNode) { g.connect(pNode); pNode.connect(masterGain); }
+      else g.connect(masterGain);
+
+      src.start(t, Math.random() * 0.4, 0.26);
+    }
+
+    function updateAmbientMood() {
+      if (!ac || !droneFilter || !droneGain || !choirGain) return;
+      const t = ac.currentTime;
+      const tense = S.mode === 'run' || S.mode === 'hide' || S.mode === 'jump' || Boolean(S.mon);
+      droneFilter.frequency.setTargetAtTime(tense ? 480 : S.mode === 'menu' ? 130 : 220, t, 0.25);
+      droneGain.gain.setTargetAtTime(tense ? 0.38 : 0.26, t, 0.25);
+      choirGain.gain.setTargetAtTime(tense ? 0.12 : 0.055, t, 0.4);
+
+      if (T > nextPulse) {
+        nextPulse = T + (tense ? 0.72 : 1.45);
+        playHeartbeat(tense);
+      }
+      if (T > nextScrape && S.mode !== 'menu') {
+        nextScrape = T + (tense ? 2.2 : 4.5) + Math.random() * 5;
+        playMetalScrape();
+      }
+      if (T > nextClick && (tense || S.dark)) {
+        nextClick = T + 0.9 + Math.random() * 2.8;
+        playClick();
+      }
+    }
+
+    function tone(freq, dur, vol = 0.2, type = 'sine', toFreq, panValue = 0) {
+      if (!ac || !masterGain) return;
+      const o = ac.createOscillator();
+      const g = ac.createGain();
+      const t = ac.currentTime;
+      o.type = type;
+      o.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(vol, t);
+      const out = panNode(panValue);
+      if (dur > 0) {
+        if (toFreq) o.frequency.exponentialRampToValueAtTime(Math.max(1, toFreq), t + dur);
+        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(g);
+        if (out) { g.connect(out); out.connect(masterGain); }
+        else g.connect(masterGain);
+        o.start(t);
+        o.stop(t + dur + 0.02);
+      } else {
+        o.connect(g);
+        if (out) { g.connect(out); out.connect(masterGain); }
+        else g.connect(masterGain);
+        o.start(t);
+      }
+    }
+    const creak = () => tone(90 + Math.random() * 120, 0.35, 0.08, 'sawtooth', 50 + Math.random() * 60, Math.random() * 1.4 - 0.7);
+    const knock = () => [0, 260, 520].forEach((m) => later(() => tone(110, 0.16, 0.55, 'square', 40), m));
+    
+    // УСИЛЕННЫЙ КРИК
+    function scream() {
+      if (!ac || !masterGain) return;
+      const t = ac.currentTime;
+      const ws = ac.createWaveShaper();
+      const g = ac.createGain();
+      ws.curve = gritCurve || Float32Array.from({ length: 256 }, (_, i) => Math.tanh((i / 128 - 1) * 8));
+      g.gain.setValueAtTime(1.0, t);
+      g.gain.setValueAtTime(1.0, t + 0.8);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 1.8);
+      ws.connect(g).connect(masterGain);
+
+      const lfo = ac.createOscillator();
+      const depth = ac.createGain();
+      lfo.frequency.value = 22 + Math.random() * 18;
+      depth.gain.value = 140;
+      lfo.connect(depth);
+      lfo.start(t);
+      lfo.stop(t + 1.8);
+
+      [480, 720, 980, 1350, 1900, 2600, 3200].forEach((f) => {
+        const o = ac.createOscillator();
+        o.type = 'sawtooth';
+        o.frequency.setValueAtTime(f * 0.45, t);
+        o.frequency.exponentialRampToValueAtTime(f * (1.3 + Math.random() * 0.6), t + 0.08);
+        o.frequency.exponentialRampToValueAtTime(f * 0.35, t + 1.8);
+        depth.connect(o.frequency);
+        o.connect(ws);
+        o.start(t);
+        o.stop(t + 1.8);
+      });
+
+      const buf = ac.createBuffer(1, ac.sampleRate * 1.8, ac.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      const noise = ac.createBufferSource();
+      noise.buffer = buf;
+      noise.connect(ws);
+      noise.start(t);
+      
+      tone(38, 1.4, 0.7, 'square', 18);
+      tone(4200, 0.15, 0.35, 'sawtooth', 1800);
+      later(() => tone(3800, 0.12, 0.28, 'square', 900), 80);
+    }
+
+    // --- UI ---
+    function setUI(elId, text, btns = []) {
+      const el = $(elId);
+      el.innerHTML = '';
+      if (text) {
+        const p = document.createElement('p');
+        p.textContent = text;
+        el.append(p);
+      }
+      btns.forEach(([label, fn]) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.onclick = () => { ensureAudio(); fn(); };
+        el.append(b);
+      });
+    }
+    const say = (text, btns) => {
+      clearTimers();
+      document.body.className = '';
+      joy = null; look = null; keys = Object.create(null); curAct = '';
+      setUI('act');
+      setUI('ov', text, btns);
+    };
+    const clearOv = () => { clearTimers(); setUI('ov'); };
+    const setTask = (t) => { $('task').textContent = t; };
+
+    // --- Сценарии ---
+    function menu() {
+      S = { mode: 'menu' };
+      setTask('');
+      say('Наушники сделают страшнее. Будут громкие крики и резкие скримеры.', [
+        ['Играть', part1],
+        ['Часть 1: Дом', part1],
+        ['Часть 2: Улица', part2]
+      ]);
+      document.body.className = 'menu';
+    }
+
+    const spot = (x, y, n, f) => ({ x, y, n, f, open: 0 });
+    function note(t) { S.msg = t; S.msgT = T + 2; creak(); }
+
+    function walk(o) {
+      clearOv();
+      curAct = '';
+      setUI('act');
+      S = Object.assign({
+        mode: 'walk', a: -Math.PI / 2, pitch: 0,
+        px: 180, py: 520, spots: [], walls: [],
+        mon: null, next: 6, step: 0, dark: 0, hunt: 0, walk: 0
+      }, o);
+      setTask(o.task);
+    }
+
+    function part1() {
+      const names = ['Шкаф', 'Комод', 'Кровать', 'Диван', 'Стол', 'Сундук'];
+      const pts = [[60, 110], [180, 90], [300, 120], [60, 300], [300, 310], [70, 470]];
+      const keyIdx = rnd(6);
+      walk({
+        task: 'Найди ключ. Он не должен тебя поймать.',
+        retry: part1,
+        spots: names.map((n, i) => spot(...pts[i], n, () => (i === keyIdx ? dark() : note('Пусто…'))))
+      });
+    }
+
+    function dark() {
+      scream();
+      say('Ключ у тебя! …Щёлк. Свет погас. Остался только фонарик.', [['Искать люк', () => {
+        const stair = { x: 70 + rnd(220), y0: 340, dir: -1, open: 0, go: basement };
+        walk({
+          task: 'Найди люк, открой его и спустись по лестнице',
+          dark: 1, hunt: 1, retry: dark, stair,
+          spots: [{
+            ...spot(stair.x, stair.y0 + 8, 'Люк', () => { stair.open = T; creak(); note('Люк открыт. Спускайся!'); }),
+            flat: true
+          }]
+        });
+      }]]);
+    }
+
+    function basement() {
+      walk({
+        task: 'Подвал. Найди щиток и включи свет',
+        dark: 1, hunt: 1, retry: basement, px: 40, py: 540,
+        walls: [[0, 400, 260, 16], [100, 250, 260, 16], [0, 110, 250, 16]],
+        spots: [spot(320, 48, 'Щиток', () => {
+          knock();
+          say('Свет горит! …ТУК. ТУК. ТУК. Звук идёт со второго этажа.', [['Идти к лестнице', hall]]);
+        })]
+      });
+    }
+
+    function hall() {
+      walk({
+        task: 'Поднимись по лестнице на 2 этаж',
+        retry: hall,
+        stair: { x: 180, y0: 340, dir: 1, open: 1, go: upstairs },
+        spots: []
+      });
+      knock();
+    }
+
+    function upstairs() {
+      const pts = [[55, 80], [305, 80], [55, 250], [305, 250], [180, 65]];
+      const keyIdx = rnd(5);
+      let tries = 0;
+      walk({
+        task: '2 этаж. Обыщи шкафы: кто издавал звук?',
+        retry: upstairs,
+        walls: [[0, 170, 110, 8], [250, 170, 110, 8], [0, 340, 110, 8], [250, 340, 110, 8], [118, 30, 8, 90], [234, 30, 8, 90]],
+        spots: pts.map((p, i) => spot(...p, 'Шкаф ' + (i + 1), () => {
+          if (i !== keyIdx && tries < 4) {
+            tries++;
+            knock();
+            return note('Только старые вещи. Стук повторился…');
+          }
+          say('Колонка! Та самая. Это она стучала… Сзади скрипит пол.', [
+            ['Обернуться', () => jump('МОНСТР СХВАТИЛ ТЕБЯ', 'Вырваться и бежать!', chase)]
+          ]);
+        }))
+      });
+    }
+
+    function jump(text, label, fn) {
+      S = { mode: 'jump', t: T };
+      setTask('');
+      say('');
+      scream();
+      navigator.vibrate?.([400, 60, 300, 60, 600]);
+      later(() => say(text, [[label, fn], ['В меню', menu]]), 1800);
+    }
+
+    function chase() {
+      clearOv();
+      S = { mode: 'run', d: 0, y: 0, v: 0, obs: [], gap: 1, hit: 0 };
+      setTask('Беги! Жми на экран или пробел, чтобы прыгать');
+      scream();
+    }
+    function hop() { if (S.mode === 'run' && S.y === 0) { S.v = 520; creak(); } }
+
+    function ending() {
+      S = { mode: 'door', t: T };
+      setTask('');
+      say('');
+      [800, 1700, 2600].forEach((m) => later(knock, m));
+      later(() => say('Ты на улице! Дверь захлопнулась перед монстром. Он бьёт в неё… Первая часть пройдена.', [
+        ['Часть 2', part2],
+        ['В меню', menu]
+      ]), 3500);
+    }
+
+    function part2() {
+      const friend = 2 + rnd(5);
+      let asked = 0;
+      const no = ['«Уходи!»', 'Никто не открывает…', '«Я тебе не верю».', 'Свет гаснет, шторы закрываются.'];
+      walk({
+        task: 'Постучись в дома и попроси спрятаться',
+        street: 1, retry: part2, px: 180, py: 560,
+        spots: Array.from({ length: 10 }, (_, i) => spot(i % 2 ? 315 : 45, 70 + (i >> 1) * 108, 'Дом ' + (i + 1), () => {
+          knock();
+          if (++asked < friend) return note(no[rnd(4)]);
+          say('«Быстрее, заходи! Прячься в шкаф!»', [['Залезть в шкаф', hide]]);
+        }))
+      });
+    }
+
+    function hide() {
+      clearOv();
+      S = { mode: 'hide', t: T, air: 1, hold: 0, safe: 0, btn: 0 };
+      setTask('Ты в шкафу. Тихо…');
+      knock();
+    }
+
+    function phone() {
+      const keyIdx = rnd(4);
+      const names = ['Стол', 'Диван', 'Полка', 'Тумбочка'];
+      const pts = [[60, 100], [300, 140], [70, 330], [290, 380]];
+      say('Он ушёл. Нужно найти телефон и позвонить маме.', [['Искать телефон', () => walk({
+        task: 'Найди телефон',
+        dark: 1, retry: phone,
+        spots: pts.map((p, i) => spot(...p, names[i], () => (i === keyIdx ? call() : note('Телефона тут нет'))))
+      })]]);
+    }
+
+    function call() {
+      S = { mode: 'menu' };
+      setTask('');
+      say('Ты: «Мама, забери меня, здесь монстр!»', [['Слушать', () => say(
+        'Мама: «Никуда не выходи. Я еду. На рассвете мы уедем в другой город».',
+        [['Ждать рассвета', () => {
+          S = { mode: 'dawn', t: T };
+          setTask('');
+          say('');
+          later(() => say('Вы уехали. Вторая часть пройдена. Но в зеркале заднего вида кто-то стоит… СКОРО ВЫЙДЕТ ЧАСТЬ 3.', [
+            ['В меню', menu]
+          ]), 4000);
+        }]]
+      )]]);
+    }
+
+    // --- Ввод ---
+    const cv = $('c');
+    let W = 360, H = 600;
+    function resize() {
+      const r = cv.clientWidth / cv.clientHeight || 0.6;
+      W = r > 1 ? Math.round(390 * r) : 360;
+      H = r > 1 ? 390 : Math.round(360 / r);
+      cv.width = W; cv.height = H;
+    }
+    addEventListener('resize', resize);
+    resize();
+
+    const pos = (e) => {
+      const r = cv.getBoundingClientRect();
+      return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
+    };
+    cv.onpointerdown = (e) => {
+      ensureAudio();
+      if (S.mode === 'run') return hop();
+      const [x, y] = pos(e);
+      cv.setPointerCapture(e.pointerId);
+      if (x < W / 2) joy = { id: e.pointerId, x, y, dx: 0, dy: 0 };
+      else look = { id: e.pointerId, x, y };
+    };
+    cv.onpointermove = (e) => {
+      const [x, y] = pos(e);
+      if (joy && joy.id === e.pointerId) {
+        const dx = x - joy.x, dy = y - joy.y;
+        const len = Math.max(45, Math.hypot(dx, dy));
+        joy.dx = dx / len; joy.dy = dy / len;
+      }
+      if (look && look.id === e.pointerId) {
+        if (S.mode === 'walk' && !$('ov').innerHTML) {
+          S.a += (x - look.x) * 0.008;
+          S.pitch = clamp((S.pitch || 0) - (y - look.y) * 0.005, -0.8, 0.6);
+        }
+        look.x = x; look.y = y;
+      }
+    };
+    cv.onpointerup = cv.onpointercancel = (e) => {
+      if (joy && joy.id === e.pointerId) joy = null;
+      if (look && look.id === e.pointerId) look = null;
+    };
+
+    addEventListener('keydown', (e) => {
+      keys[e.code] = 1;
+      if (e.code === 'Space') { e.preventDefault(); hop(); }
+      if (e.code === 'KeyE' && S.near && !$('ov').innerHTML) useSpot(S.near);
+      if (e.key === 'Shift' && S.mode === 'hide') S.hold = 1;
+    });
+    addEventListener('keyup', (e) => {
+      keys[e.code] = 0;
+      if (e.key === 'Shift') S.hold = 0;
+    });
+
+    function useSpot(p) {
+      const snap = S;
+      if (p.flat) return p.f();
+      if (p.open) return;
+      p.open = T;
+      creak(); creak();
+      later(() => { if (S === snap) { p.open = 0; p.f(); } }, snap.street ? 100 : 1100);
+    }
+
+    const triggerBoo = () => {
+      S.boo = T + 0.95;
+      nextBoo = T + 45 + Math.random() * 35;
+      scream();
+      navigator.vibrate?.([350, 50, 450]);
+    };
+
+    // --- 2D-графика ---
+    const rect = (x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); };
+    function dot(x, y, r, c, ry = r) {
+      ctx.fillStyle = c;
+      ctx.beginPath();
+      ctx.ellipse(x, y, r, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    function text(t, x, y, size = 15, c = '#d9d4c7') {
+      ctx.fillStyle = c;
+      ctx.font = `${size}px Georgia`;
+      ctx.textAlign = 'center';
+      ctx.fillText(t, x, y);
+    }
+    
+    // УЛУЧШЕННЫЙ 2D МОНСТР
+    function monster2D(x, y, s) {
+      ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+      const j = () => (Math.random() - 0.5) * 4;
+      
+      ctx.strokeStyle = '#030101'; ctx.lineWidth = 6;
+      for (const d of [-1, 1]) {
+        for (let i = 0; i < 4; i++) {
+          ctx.beginPath();
+          ctx.moveTo(d * 18, i * 18 - 15);
+          ctx.lineTo(d * (55 + i * 8) + j(), i * 28 - 50);
+          ctx.lineTo(d * (70 - i * 3) + j(), i * 35 + 25);
+          ctx.stroke();
+        }
+      }
+      
+      dot(0, 5, 38, '#080404', 70);
+      dot(j() * 0.5, -28, 36, '#b0a898', 48);
+      
+      for (const d of [-1, 1]) {
+        dot(d * 16, -42, 12, '#000', 16);
+        dot(d * 16 + j() / 3, -42, 3.5, '#ff1a00');
+        dot(d * 16 - 2, -45, 1.2, '#ffaaaa');
+      }
+      
+      dot(0, -5, 22, '#120000', 28 + j());
+      
+      ctx.fillStyle = '#e8e0c4';
+      for (let i = -18; i < 18; i += 5) {
+        for (const d of [-1, 1]) {
+          const y0 = -2 + d * (18 - Math.abs(i) / 2.5);
+          ctx.beginPath();
+          ctx.moveTo(i, y0); 
+          ctx.lineTo(i + 5, y0);
+          ctx.lineTo(i + 2.5, y0 - d * (14 + (i & 3) + Math.random() * 4));
+          ctx.fill();
+        }
+      }
+      
+      ctx.fillStyle = '#5a0000';
+      for (let i = 0; i < 5; i++) {
+        const bx = (Math.random() - 0.5) * 30;
+        const by = 8 + Math.random() * 25;
+        ctx.beginPath();
+        ctx.ellipse(bx, by, 2 + Math.random() * 3, 6 + Math.random() * 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      
+      ctx.restore();
+    }
+    
+    // УСИЛЕННОЕ СТРАШНОЕ ЛИЦО
+    function face(x, y, r) {
+      ctx.save();
+      ctx.translate(x + (Math.random() - 0.5) * r * 0.12, y + (Math.random() - 0.5) * r * 0.12);
+      ctx.scale(r / 100, r / 100);
+      
+      const grad = (cx, cy, r0, stops) => {
+        const g = ctx.createRadialGradient(cx, cy, 1, cx, cy, r0);
+        stops.forEach(([p, col]) => g.addColorStop(p, col));
+        return g;
+      };
+      
+      dot(0, 0, 98, grad(0, -25, 140, [
+        [0, '#d8d0be'], 
+        [0.35, '#9a9080'], 
+        [0.7, '#2a1814'], 
+        [1, '#000']
+      ]), 145);
+      
+      ctx.lineWidth = 1.1; 
+      ctx.strokeStyle = '#4a1010aa';
+      for (let i = 0; i < 80; i++) {
+        let u = (Math.random() - 0.5) * 180, v = (Math.random() - 0.5) * 260;
+        ctx.beginPath(); 
+        ctx.moveTo(u, v);
+        for (let j = 0; j < 5; j++) { 
+          u += (Math.random() - 0.5) * 22; 
+          v += Math.random() * 16; 
+          ctx.lineTo(u, v); 
+        }
+        ctx.stroke();
+      }
+      
+      for (const d of [-1, 1]) {
+        dot(d * 40, -42, 38, grad(d * 40, -42, 38, [
+          [0, '#000'], 
+          [0.55, '#000'], 
+          [0.8, '#3a0505'], 
+          [1, '#3a050500']
+        ]), 34);
+        
+        dot(d * 39, -40, 11, grad(d * 39, -40, 11, [
+          [0, '#fff'], 
+          [0.3, '#ff2200'], 
+          [0.7, '#aa0000'], 
+          [1, '#300000']
+        ]));
+        
+        dot(d * 39, -40, 2.8, '#000');
+        
+        ctx.fillStyle = '#6a0000';
+        ctx.beginPath();
+        ctx.moveTo(d * 32, -25);
+        ctx.lineTo(d * 28, 15 + Math.random() * 20);
+        ctx.lineTo(d * 36, 10 + Math.random() * 15);
+        ctx.fill();
+      }
+      
+      dot(-9, 2, 4, '#0a0000', 11); 
+      dot(9, 2, 4, '#0a0000', 11);
+      
+      dot(0, 68, 62, grad(0, 68, 70, [
+        [0, '#000'], 
+        [0.5, '#000'], 
+        [0.85, '#2a0000'],
+        [1, '#4a0000']
+      ]), 72 + Math.random() * 8);
+      
+      for (let i = -52; i <= 52; i += 7) {
+        for (const d of [-1, 1]) {
+          const v = 68 + d * 68 * Math.sqrt(Math.max(0, 1 - (i / 62) ** 2));
+          const len = 18 + ((i * i * 11) % 22) + Math.random() * 8;
+          ctx.fillStyle = Math.random() < 0.4 ? '#e8dfb0' : '#c8b888';
+          ctx.beginPath();
+          ctx.moveTo(i - 5, v); 
+          ctx.lineTo(i + 5, v);
+          ctx.lineTo(i + (Math.random() - 0.5) * 6, v - d * len);
+          ctx.fill();
+        }
+      }
+      
+      ctx.fillStyle = '#5a0000';
+      for (let i = 0; i < 8; i++) {
+        const bx = (Math.random() - 0.5) * 70;
+        const by = 90 + Math.random() * 40;
+        ctx.beginPath();
+        ctx.ellipse(bx, by, 3 + Math.random() * 5, 10 + Math.random() * 18, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      
+      ctx.restore();
+    }
+
+    // --- 3D (Three.js) ---
+    const gl = new THREE.WebGLRenderer({ canvas: $('g'), antialias: true });
+    gl.shadowMap.enabled = true;
+    gl.shadowMap.type = THREE.PCFSoftShadowMap;
+    gl.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+
+    let sc3, cam, builtScene, mob, lamp, anim = [], runState = {};
+    const texCache = new Map();
+
+    function getTex(kind, rx, ry) {
+      const key = `${kind}:${rx}:${ry}`;
+      if (texCache.has(key)) return texCache.get(key);
+      const c = document.createElement('canvas');
+      c.width = c.height = 256;
+      const g = c.getContext('2d');
+      const fill = (x, y, w, h, s) => { g.fillStyle = s; g.fillRect(x, y, w, h); };
+      fill(0, 0, 256, 256, ['#6b4a30', '#6a6254', '#4a2c1a', '#555458'][kind]);
+      for (let i = 0; i < 2500; i++) {
+        fill(rnd(256), rnd(256), 1 + rnd(3), kind === 1 || kind === 3 ? 1 + rnd(3) : 8 + rnd(30), Math.random() < 0.6 ? '#0002' : '#fff1');
+      }
+      if (kind === 0) for (let i = 0; i < 256; i += 32) { fill(i, 0, 2, 256, '#000a'); fill(i, rnd(256), 32, 2, '#000a'); }
+      if (kind === 1) {
+        for (let i = 0; i < 256; i += 32) fill(i, 0, 12, 170, '#0002');
+        fill(0, 170, 256, 86, '#2c1b10'); fill(0, 170, 256, 6, '#120a05');
+      }
+      const t = new THREE.CanvasTexture(c);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.repeat.set(rx, ry);
+      texCache.set(key, t);
+      return t;
+    }
+
+    function disposeScene(scene) {
+      if (!scene) return;
+      scene.traverse((obj) => {
+        if (obj.geometry) obj.geometry.dispose();
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          mats.forEach((m) => m.dispose());
+        }
+      });
+    }
+
+    const mat = (c, o = {}) => new THREE.MeshPhongMaterial({ color: c, shininess: 8, ...o });
+    function mesh(parent, geo, m, x, y, z) {
+      const o = new THREE.Mesh(geo, typeof m === 'object' ? m : mat(m));
+      o.position.set(x, y, z);
+      o.castShadow = o.receiveShadow = true;
+      parent.add(o);
+      return o;
+    }
+    const box = (p, w, h, d, m, x, y, z) => mesh(p, new THREE.BoxGeometry(w, h, d), m, x, y, z);
+    const ball = (p, r, m, x, y, z) => mesh(p, new THREE.SphereGeometry(r, 16, 12), m, x, y, z);
+    const cone = (p, r, h, m, x, y, z, n = 8) => mesh(p, new THREE.ConeGeometry(r, h, n), m, x, y, z);
+    const grp = (p, x = 0, y = 0, z = 0) => { const o = new THREE.Group(); o.position.set(x, y, z); p.add(o); return o; };
+
+    // СТРАШНЫЙ 3D МОНСТР
+    function beast() {
+      const m = new THREE.Group();
+      const skin = mat('#120a0a', { shininess: 50 });
+      const pale = mat('#b8b0a0', { shininess: 35 });
+      const black = mat('#020000');
+      const red = new THREE.MeshBasicMaterial({ color: '#ff0a00' });
+      const tooth = mat('#e0d8b8');
+      const darkSkin = mat('#0a0505', { shininess: 60 });
+      
+      const limb = (a, b, r) => {
+        const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b);
+        const v = B.clone().sub(A);
+        const o = mesh(m, new THREE.CylinderGeometry(r * 0.4, r, v.length(), 6), skin, 0, 0, 0);
+        o.position.copy(A).add(B).multiplyScalar(0.5);
+        o.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), v.normalize());
+        return o;
+      };
+      
+      for (const d of [-1, 1]) {
+        limb([d * 4, 38, 0], [d * 14, 18, 8], 3.2);
+        limb([d * 14, 18, 8], [d * 10, -2, 2], 2.3);
+        limb([d * 6, 62, 0], [d * 28, 48, -6], 2.8);
+        limb([d * 28, 48, -6], [d * 24, 22, 14], 2.0);
+        for (let i = -1; i < 2; i++) {
+          limb([d * 24, 22, 14], [d * 26 + i * 6, 4, 22], 0.9);
+        }
+      }
+      
+      // Дополнительные длинные руки
+      for (const d of [-1, 1]) {
+        limb([d * 3, 55, -4], [d * 32, 70, -18], 1.8);
+        limb([d * 32, 70, -18], [d * 38, 45, -8], 1.4);
+        for (let i = -1; i < 2; i++) {
+          limb([d * 38, 45, -8], [d * 42 + i * 5, 28, 2], 0.7);
+        }
+      }
+      
+      const body = ball(m, 9, skin, 0, 52, 0);
+      body.scale.set(0.85, 2.4, 0.65);
+      
+      // Шипы на спине
+      for (let i = 0; i < 6; i++) {
+        const spine = cone(m, 1.8 - i * 0.15, 8 + i * 1.5, darkSkin, 0, 40 + i * 7, -8);
+        spine.rotation.x = -0.6 - i * 0.08;
+      }
+      
+      const hd = grp(m, 0, 82, 4);
+      const skull = ball(hd, 11, pale, 0, 0, 0);
+      skull.scale.set(0.95, 1.45, 0.95);
+      
+      for (const d of [-1, 1]) {
+        ball(hd, 3.8, black, d * 4.2, 4, 8.5);
+        const eye = ball(hd, 1.1, red, d * 4.2, 4, 11.8);
+        eye.scale.set(1, 1.3, 0.6);
+      }
+      
+      const jaw = ball(hd, 5.5, black, 0, -9, 7);
+      jaw.scale.set(1.1, 1.6, 0.9);
+      
+      for (let i = -4; i < 5; i++) {
+        const upper = cone(hd, 0.9, 4.5, tooth, i * 1.4, -2, 11.5);
+        upper.rotation.x = Math.PI;
+        cone(hd, 0.85, 4.2, tooth, i * 1.3, -14, 10.5);
+      }
+      
+      for (const d of [-1, 1]) {
+        const fang = cone(hd, 1.1, 6, tooth, d * 6, -6, 9);
+        fang.rotation.z = d * 0.4;
+        fang.rotation.x = 0.3;
+      }
+      
+      m.head = hd;
+      return m;
+    }
+
+    function startScene(bg, amb, far) {
+      disposeScene(sc3);
+      sc3 = new THREE.Scene();
+      sc3.background = new THREE.Color(bg);
+      sc3.fog = new THREE.Fog(bg, 40, far);
+      cam = new THREE.PerspectiveCamera(68, W / H, 1, 1500);
+      cam.rotation.order = 'YXZ';
+      sc3.add(cam, new THREE.AmbientLight('#8a8ca0', amb));
+      lamp = new THREE.SpotLight('#ffe6bd', 1.25, 420, 0.6, 0.6, 1);
+      lamp.castShadow = true;
+      lamp.shadow.mapSize.set(512, 512);
+      lamp.target.position.set(0, -6, -60);
+      cam.add(lamp, lamp.target);
+      lamp.position.set(5, -4, 0);
+      anim = [];
+    }
+
+    function plane(y, hole, m) {
+      const seg = (a, b, c, d) => {
+        if (c <= a || d <= b) return;
+        const g = new THREE.PlaneGeometry(c - a, d - b);
+        const o = mesh(sc3, g, m, (a + c) / 2, y, (b + d) / 2);
+        o.rotation.x = y ? Math.PI / 2 : -Math.PI / 2;
+      };
+      if (!hole) return seg(0, 30, 360, 590);
+      const [a, b, c, d] = hole;
+      seg(0, 30, 360, b); seg(0, d, 360, 590); seg(0, b, a, d); seg(c, b, 360, d);
+    }
+
+    function furniture(g, p) {
+      const n = p.n, w = mat('#fff', { map: getTex(2, 1, 1), shininess: 30 }), brass = mat('#c9a45a', { shininess: 90 });
+      if (n.startsWith('Шкаф')) {
+        box(g, 48, 78, 3, w, 0, 39, -13);
+        for (const d of [-1, 1]) box(g, 3, 78, 26, w, d * 24, 39, 0);
+        const doors = [-1, 1].map((d) => {
+          const q = grp(g, d * 24, 40, 14);
+          box(q, 23.5, 72, 2, w, -d * 12, 0, 0);
+          ball(q, 1.5, brass, -d * 21, 0, 3);
+          return q;
+        });
+        return (k) => { doors[0].rotation.y = -k * 1.9; doors[1].rotation.y = k * 1.9; };
+      }
+      box(g, 46, 34, 24, w, 0, 17, 0);
+      return () => {};
+    }
+
+    function buildWalk(s) {
+      startScene(s.street ? '#0a1022' : '#030202', s.dark ? 0.18 : s.street ? 0.45 : 0.38, s.street ? 620 : s.dark ? 260 : 520);
+      const wallMat = mat('#fff', { map: getTex(1, 1, 1) });
+      const st = s.stair;
+      const hole = st && [st.x - 30, st.y0 - 120, st.x + 30, st.y0];
+      plane(0, st && st.dir < 0 && hole, mat('#fff', { map: getTex(s.street ? 3 : 0, 1, 1), side: THREE.DoubleSide }));
+      if (!s.street) plane(90, st && st.dir > 0 && hole, mat('#554a40', { map: getTex(0, 1, 1), side: THREE.DoubleSide }));
+
+      for (const [a, b, c, d] of [[0, 22, 360, 8], [0, 590, 360, 8], [-8, 30, 8, 560], [360, 30, 8, 560], ...s.walls]) {
+        const h0 = s.street ? 24 : 90;
+        mesh(sc3, new THREE.BoxGeometry(c, h0, d), wallMat, a + c / 2, h0 / 2, b + d / 2);
+      }
+
+      if (st) {
+        const w = mat('#fff', { map: getTex(0, 0.5, 0.2) });
+        for (let i = 0; i < 9; i++) box(sc3, 60, 10, 15, w, st.x, st.dir * (i + 1) * 9 - 5, st.y0 - i * 15 - 7);
+        if (st.dir < 0) {
+          const lid = grp(sc3, st.x, 1, st.y0 - 120);
+          box(lid, 62, 3, 122, w, 0, 0, 61);
+          anim.push(() => { lid.rotation.x = st.open ? -Math.min(1, T - st.open) * 1.7 : 0; });
+        }
+      }
+
+      for (const p of s.spots) {
+        if (p.flat) continue;
+        const g = grp(sc3, p.x, 0, p.y);
+        if (s.street) {
+          box(g, 56, 48, 56, '#4b4452', 0, 24, 0);
+          cone(g, 48, 32, '#2a1c1c', 0, 64, 0, 4).rotation.y = Math.PI / 4;
+        } else if (p.n === 'Щиток') {
+          box(g, 34, 44, 8, '#69706a', 0, 42, 0);
+        } else {
+          g.rotation.y = Math.atan2(180 - p.x, p.y < 200 ? 160 : 0);
+          const fn = furniture(g, p);
+          anim.push(() => fn(p.open ? Math.min(1, (T - p.open) / 0.7) : 0));
+        }
+      }
+
+      mob = beast();
+      sc3.add(mob);
+      builtScene = s;
+    }
+
+    function show3D() {
+      const w = $('g').clientWidth, h = $('g').clientHeight;
+      if (!w || !h) return;
+      gl.setSize(w, h, false);
+      cam.aspect = w / h;
+      cam.updateProjectionMatrix();
+      gl.render(sc3, cam);
+    }
+
+    function viewWalk(s) {
+      if (builtScene !== s) buildWalk(s);
+      const st = s.stair;
+      let y = 40 + Math.sin((s.walk || 0) * 11) * 1.6;
+      if (st && Math.abs(s.px - st.x) < 30 && s.py < st.y0) y += st.dir * Math.min(1, (st.y0 - s.py) / 120) * 80;
+      cam.position.set(s.px, y, s.py);
+      cam.rotation.set(s.pitch || 0, -s.a - Math.PI / 2, 0);
+      const q = s.mon;
+      mob.visible = !!q;
+      if (q) {
+        mob.position.set(q.x, Math.sin(T * 9) * 1.8 + 2, q.y);
+        mob.rotation.y = Math.atan2(s.px - q.x, s.py - q.y);
+        mob.head.rotation.z = Math.sin(T * 28) * 0.22 + (Math.random() < 0.08 ? 0.7 : 0);
+        mob.head.rotation.x = Math.sin(T * 15) * 0.12;
+      }
+      lamp.intensity = 1.25 * (s.dark && Math.random() < 0.03 ? 0.3 : 1);
+      anim.forEach((fn) => fn());
+      show3D();
+    }
+
+    function drawMinimap(s) {
+      const k = 0.19, X = W - 86, Y = 34;
+      rect(X, Y, 360 * k, 600 * k, '#0008');
+      for (const w of s.walls) rect(X + w[0] * k, Y + w[1] * k, w[2] * k, w[3] * k, '#887660');
+      if (!s.dark) for (const p of s.spots) rect(X + p.x * k - 2, Y + p.y * k - 2, 5, 5, '#c99a3a');
+      const ax = X + s.px * k, ay = Y + s.py * k;
+      dot(ax, ay, 3, '#fff');
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ax + Math.cos(s.a) * 10, ay + Math.sin(s.a) * 10); ctx.stroke();
+      if (s.mon) dot(X + s.mon.x * k, Y + s.mon.y * k, 4, '#f22');
+    }
+
+    function doWalk(dt) {
+      const s = S;
+      const busy = Boolean($('ov').innerHTML);
+      let turn = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+      let go = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+      let str = 0;
+      if (joy) { str = joy.dx; go = -joy.dy; }
+
+      const stairOk = (x, y) => {
+        const t = s.stair;
+        if (!t) return true;
+        const inside = (px, py) => Math.abs(px - t.x) < 30 && py < t.y0 && py > t.y0 - 135;
+        const was = inside(s.px, s.py), is = inside(x, y);
+        if (is && !was) return Boolean(t.open) && s.py >= t.y0;
+        if (was && !is) return y >= t.y0;
+        return true;
+      };
+      const free = (x, y) =>
+        x > 14 && x < 346 && y > 44 && y < 576 &&
+        !s.walls.some((w) => x > w[0] - 11 && x < w[0] + w[2] + 11 && y > w[1] - 11 && y < w[1] + w[3] + 11) &&
+        !s.spots.some((p) => !p.flat && Math.hypot(x - p.x, y - p.y) < 31) &&
+        stairOk(x, y);
+
+      if (!busy) {
+        s.a += turn * 2.3 * dt;
+        const c = Math.cos(s.a), sn = Math.sin(s.a);
+        const nx = s.px + (c * go - sn * str) * 90 * dt;
+        const ny = s.py + (sn * go + c * str) * 90 * dt;
+        if (free(nx, s.py)) s.px = nx;
+        if (free(s.px, ny)) s.py = ny;
+        const mv = Math.min(1, Math.hypot(go, str)) * dt;
+        s.walk += mv; s.step += mv;
+        if (s.step > 0.55) { s.step = 0; creak(); }
+      }
+
+      let near = null;
+      for (const p of s.spots) if (Math.hypot(p.x - s.px, p.y - s.py) < 58) near = p;
+
+      if (!nextBoo || busy || nextBoo - T > 100) nextBoo = Math.max(nextBoo, T + 25 + Math.random() * 25);
+      else if (T > nextBoo) triggerBoo();
+
+      if (s.hunt && !busy) {
+        s.next -= dt;
+        if (!s.mon && s.next < 0) {
+          let ax, ay;
+          do { ax = 30 + rnd(300); ay = 60 + rnd(500); } while (Math.hypot(ax - s.px, ay - s.py) < 170);
+          s.mon = { x: ax, y: ay, life: 5 + Math.random() * 3 };
+          tone(200, 1.2, 0.25, 'sawtooth', 45);
+        }
+        const q = s.mon;
+        if (q) {
+          const dx = s.px - q.x, dy = s.py - q.y, dist = Math.hypot(dx, dy) || 1;
+          q.x += (dx / dist) * 48 * dt; q.y += (dy / dist) * 48 * dt;
+          q.life -= dt;
+
+          const toMob = Math.atan2(q.x - s.px, q.y - s.py);
+          const camDir = Math.sin(s.a);
+          const camSide = Math.cos(s.a);
+          const relX = (q.x - s.px) / dist;
+          const relY = (q.y - s.py) / dist;
+          const panVal = clamp(relX * camSide - relY * camDir, -1, 1);
+          if (T > nextStep) {
+            nextStep = T + clamp(0.26 + dist * 0.0022, 0.24, 0.85);
+            playMonsterStep(dist, panVal);
+          }
+
+          if (dist < 26) return jump('ОН ТЕБЯ СЪЕЛ', 'Ещё раз', s.retry);
+          if (q.life < 0) { s.mon = null; s.next = 4 + Math.random() * 5; }
+        }
+      }
+
+      const t = s.stair;
+      if (t && t.open && !busy && Math.abs(s.px - t.x) < 30 && t.y0 - s.py > 108) return t.go();
+
+      viewWalk(s);
+      drawMinimap(s);
+
+      // УСИЛЕННЫЙ СКРИМЕР
+      if (s.boo - 0.12 > T) {
+        rect(0, 0, W, H, '#000e');
+        if (s.boo - T > 0.82) {
+          rect(0, 0, W, H, '#fff');
+        } else if (s.boo - T > 0.55) {
+          rect(0, 0, W, H, '#3a0000');
+          face(W / 2, H * 0.48, H * (0.78 + (0.95 - s.boo + T) * 0.9));
+        } else {
+          face(W / 2, H * 0.5, H * (0.68 + (0.95 - s.boo + T) * 0.7));
+        }
+      }
+      if (s.mon && !busy) text('Он рядом!', W / 2, H - 70, 18, '#f55');
+      if (s.msgT > T) text(s.msg, W / 2, H - 45, 17, '#fff');
+
+      if (joy) { dot(joy.x, joy.y, 45, '#fff2'); dot(joy.x + joy.dx * 45, joy.y + joy.dy * 45, 20, '#fff7'); }
+      else if (!busy) { dot(80, H - 75, 45, '#fff1'); dot(80, H - 75, 20, '#fff3'); }
+
+      const label = busy ? '' : near ? near.n : '';
+      s.near = busy ? null : near;
+      if (label !== curAct) {
+        curAct = label;
+        setUI('act', '', label ? [[(s.street ? 'Постучать: ' : 'Осмотреть: ') + label, () => s.near && useSpot(s.near)]] : []);
+      }
+      if (!busy && T % 8 < 4) text(W < H ? 'Поверни телефон боком' : 'Слева идти, справа осматриваться', W / 2, H - 10, 13, '#aaa');
+    }
+
+    function doRun(dt) {
+      const s = S;
+      s.d += dt; s.gap -= dt; s.hit -= dt;
+      s.v -= 1400 * dt;
+      s.y = Math.max(0, s.y + s.v * dt);
+      if (!s.y) s.v = 0;
+      if (s.gap < 0 && s.d < 23) { s.obs.push({ x: 590 }); s.gap = 1.4 + Math.random() * 0.8; }
+
+      if (builtScene !== s) {
+        startScene('#070203', 0.25, 480);
+        builtScene = s;
+        const m = (k, a, b) => mat('#fff', { map: getTex(k, a, b) });
+        runState = { f: m(0, 1, 30), w: m(1, 30, 1) };
+        box(sc3, 120, 4, 2700, runState.f, 0, -2, -1200);
+        box(sc3, 120, 4, 2700, '#181210', 0, 92, -1200);
+        for (const d of [-1, 1]) box(sc3, 4, 90, 2700, runState.w, d * 62, 45, -1200);
+        runState.door = box(sc3, 60, 80, 4, new THREE.MeshBasicMaterial({ color: '#dfe6ff' }), 0, 40, 0);
+      }
+
+      if (T > nextStep) {
+        nextStep = T + 0.28;
+        playMonsterStep(45, (Math.random() - 0.5) * 0.35);
+      }
+
+      runState.f.map.offset.y = s.d * 1.4;
+      runState.w.map.offset.x = s.d * 1.4;
+      for (const o of s.obs) {
+        o.x -= 210 * dt;
+        const t = (o.x + 13 - 170) / 210;
+        if (!o.m) o.m = box(sc3, 118, 20, 16, mat('#fff', { map: getTex(2, 2, 1) }), 0, 10, 0);
+        o.m.position.z = -t * 170 - 12;
+        o.m.visible = t > -0.1;
+        if (!o.done && Math.abs(t) < 0.09 && s.y < 28) { o.done = 1; s.hit = s.hit > 0 ? 99 : 3.5; scream(); }
+      }
+      const door = 380 + (27 - s.d) * 210;
+      runState.door.position.z = -Math.max(0, door - 170) * 0.8 - 20;
+      cam.position.set(Math.sin(T * 7) * 2, 38 + Math.abs(Math.sin(T * 11)) * 3 + s.y * 0.35, 0);
+      cam.rotation.set(-0.08, 0, Math.sin(T * 7) * 0.02);
+      show3D();
+
+      if (s.hit > 0 && s.hit < 9) { face(W * 0.88, H * 0.8, H * 0.22); text('Он рядом! Не споткнись', W / 2, 85, 17, '#f55'); }
+      text('Прыгай! До двери: ' + Math.max(0, Math.ceil(27 - s.d)) + ' с', W / 2, 60, 17);
+      if (s.hit > 9) return jump('ОН ТЕБЯ ДОГНАЛ', 'Бежать снова', chase);
+      if (door < 175) ending();
+    }
+
+    function doHide(dt) {
+      const s = S, t = T - s.t, near = t > 5 && t < 11;
+      if (builtScene !== s) {
+        startScene('#040303', 0.16, 420);
+        builtScene = s;
+        lamp.intensity = 0;
+        const light = new THREE.PointLight('#8fa0c8', 1, 400);
+        light.position.set(30, 70, -90);
+        sc3.add(light);
+        box(sc3, 300, 4, 400, mat('#fff', { map: getTex(0, 3, 4) }), 0, -2, -190);
+        box(sc3, 300, 100, 4, mat('#fff', { map: getTex(1, 3, 1) }), 0, 50, -300);
+        for (let i = -6; i < 7; i++) box(sc3, 4.2, 100, 1, '#160c06', i * 6, 40, -14);
+        mob = beast();
+        sc3.add(mob);
+      }
+      const z = t < 2 ? -300 : t < 11 ? Math.max(-48, -300 + (t - 2) * 90) : -48 - (t - 11) * 130;
+      mob.position.set(Math.sin(t * 1.3) * 7, t > 7 && t < 9 ? -28 : 0, z);
+      mob.head.rotation.z = Math.sin(t * 19) * 0.25;
+      mob.head.rotation.x = Math.sin(t * 12) * 0.1;
+      cam.position.set(0, 50 + Math.sin(T * 2) * 0.4, 0);
+      show3D();
+
+      if (t > 4 && t < 11 && !s.btn) {
+        s.btn = 1;
+        setUI('act', 'Он у шкафа!');
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = 'SHIFT: держи, чтобы не дышать';
+        b.onpointerdown = (e) => { b.setPointerCapture(e.pointerId); s.hold = 1; };
+        b.onpointerup = b.onpointercancel = () => { s.hold = 0; };
+        b.oncontextmenu = (e) => e.preventDefault();
+        $('act').append(b);
+      }
+      s.air = clamp(s.air + (s.hold ? -dt / 7.5 : dt / 3), 0, 1);
+
+      if (s.hold && T > nextBreath) {
+        const lowAir = s.air < 0.35;
+        nextBreath = T + (lowAir ? 0.72 : 1.15);
+        playBreath(lowAir);
+      }
+      if (near && T > nextStep) {
+        nextStep = T + 0.52;
+        playMonsterStep(clamp(Math.abs(z + 48) * 1.4 + 25, 25, 240), Math.sin(t * 1.3) * 0.6);
+      }
+
+      if (t > 4) {
+        rect(60, 70, 240, 14, '#333');
+        rect(60, 70, 240 * s.air, 14, '#7bb8c9');
+        text('Воздух', 180, 60);
+      }
+      if (near && Math.random() < dt) creak();
+      if (near && (!s.hold || !s.air)) {
+        s.safe += dt;
+        if (s.safe > 1) return jump('ОН УСЛЫШАЛ И СЪЕЛ ТЕБЯ', 'Ещё раз', hide);
+      }
+      if (t > 13) { S = { mode: 'menu' }; setUI('act'); setTask(''); phone(); }
+    }
+
+    function loop(ms) {
+      const dt = Math.min(0.05, (ms - last) / 1000) || 0;
+      last = ms;
+      T = ms / 1000;
+      updateAmbientMood();
+
+      const m = S.mode;
+      const three = m === 'walk' || m === 'run' || m === 'hide';
+      $('g').style.visibility = three ? 'visible' : 'hidden';
+      if (three) ctx.clearRect(0, 0, W, H);
+      else rect(0, 0, W, H, '#07070a');
+
+      if (m === 'jump') {
+        const t = T - S.t;
+        if (t < 0.12) {
+          rect(0, 0, W, H, '#fff');
+        } else if (t < 0.25) {
+          rect(0, 0, W, H, '#4a0000');
+        } else {
+          rect(0, 0, W, H, (T * 18) & 1 ? '#2a0000' : '#000');
+        }
+        const scale = Math.min(W * 0.72, H * 0.7) * Math.min(1, 0.4 + t * 6) * (1 + Math.max(0, t - 0.25) * 0.12);
+        face(W / 2, H * 0.48, scale);
+      } else if (m === 'walk') doWalk(dt);
+      else if (m === 'run') doRun(dt);
+      else if (m === 'door') {
+        const t = T - S.t;
+        rect(0, 420, 360, 180, '#14161c');
+        rect(110, 180, 140, 240, '#000');
+        const w = Math.max(0, 1 - t / 0.8);
+        if (w) monster2D(180, 320, 1.35);
+        rect(110, 180, 140 * (1 - w), 240, '#4a2c18');
+        if (t > 0.8 && (t % 0.9) < 0.15) rect(105, 175, 150, 250, '#8b1a1a88');
+        dot(180, 470, 10, '#d9d4c7'); rect(172, 480, 16, 30, '#d9d4c7');
+      } else if (m === 'hide') doHide(dt);
+      else if (m === 'dawn') {
+        const t = T - S.t;
+        const g = ctx.createLinearGradient(0, 0, 0, 400);
+        g.addColorStop(0, '#26304f'); g.addColorStop(1, '#e8955a');
+        ctx.fillStyle = g; ctx.fillRect(0, 0, 360, 600);
+        dot(180, 400 - t * 20, 45, '#ffd98a');
+        rect(0, 400, 360, 200, '#1b1a20');
+        const a = -60 + t * 90;
+        rect(a, 430, 100, 35, '#8d1616'); rect(a + 20, 408, 55, 24, '#8d1616');
+        dot(a + 20, 468, 12, '#000'); dot(a + 80, 468, 12, '#000');
+        monster2D(35, 385, 0.4);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    menu();
+    requestAnimationFrame(loop);
+  })();
+  </script>
+</body>
+</html>
+<style>body.menu #task::before { content: "VØID"; font-size: 32px; }</style>
+<script>document.title = "VØID";</script>
